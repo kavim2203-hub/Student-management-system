@@ -1,4 +1,4 @@
-# Greenwood Public School — Student Management System
+# Public School — Student Management System
 
 A teacher-only student records system, in three layers:
 
