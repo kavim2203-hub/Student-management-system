@@ -78,7 +78,7 @@ Open `teachers.xlsx`. Each row is one teacher:
 
 | Name | Email | Password | Department | Role |
 |---|---|---|---|---|
-| Anitha Kumar | anitha.kumar@greenwood.edu | Anitha@123 | Mathematics | Admin |
+| Anitha Kumar | anitha.kumar@teacher.edu | Anitha@123 | Mathematics | Admin |
 
 - **Add a teacher:** add a new row.
 - **Remove a teacher:** delete their row.
