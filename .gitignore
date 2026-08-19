@@ -1,0 +1,30 @@
+# Compiled C++ files
+*.exe
+*.out
+*.o
+*.obj
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+
+# Virtual environment
+venv/
+.venv/
+env/
+
+# VS Code
+.vscode/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Temporary files
+*.tmp
+*.temp
+
+# Sensitive/local data
+teachers.xlsx
+student_records.txt
