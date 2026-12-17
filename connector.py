@@ -1,114 +1,184 @@
-"""
-Student Management System - Connector
---------------------------------------
-This is a thin HTTP bridge, nothing more. All student-data logic — storage,
-add, update, delete, listing — lives in the compiled C++ program
-(student_manager.cpp -> student_manager / student_manager.exe). This file
-only:
-  1. Handles teacher login by checking teachers.xlsx (no signup route exists).
-  2. Translates each HTTP request into a call to the student_manager
-     executable and forwards its JSON output straight back to the website.
-
-Run:
-    pip install -r requirements.txt
-    g++ -std=c++17 -O2 -o student_manager student_manager.cpp      (Linux/Mac)
-    g++ -std=c++17 -O2 -o student_manager.exe student_manager.cpp  (Windows)
-    python connector.py
-Server starts on http://localhost:5000
-"""
-
 import json
 import os
+import re
 import secrets
 import subprocess
-import sys
-from datetime import datetime
+from datetime import datetime, timezone
+from pathlib import Path
 
 import openpyxl
 from flask import Flask, jsonify, request
 from flask_cors import CORS
+from werkzeug.security import check_password_hash
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-TEACHERS_FILE = os.path.join(BASE_DIR, "teachers.xlsx")
+BASE_DIR = Path(__file__).resolve().parent
+TEACHERS_FILE = Path(os.environ.get("TEACHERS_FILE", BASE_DIR / "teachers.xlsx"))
+STUDENT_MANAGER = Path(os.environ.get(
+    "STUDENT_MANAGER_EXE",
+    BASE_DIR / ("student_manager.exe" if os.name == "nt" else "student_manager")
+)).resolve()
 
-# Pick the right executable name for the platform. Override with the
-# STUDENT_MANAGER_EXE environment variable if you put the binary elsewhere.
-_default_exe = "student_manager.exe" if sys.platform.startswith("win") else "./student_manager"
-STUDENT_MANAGER = os.environ.get("STUDENT_MANAGER_EXE", os.path.join(BASE_DIR, _default_exe.lstrip("./")))
+# On Render, mount a persistent disk at /var/data and set STUDENT_DATA_FILE=/var/data/student_records.txt.
+DATA_FILE = Path(os.environ.get("STUDENT_DATA_FILE", BASE_DIR / "student_records.txt")).resolve()
+DATA_FILE.parent.mkdir(parents=True, exist_ok=True)
+
+FRONTEND_ORIGIN = os.environ.get(
+    "FRONTEND_ORIGIN",
+    "https://kavim2203-hub.github.io"
+).rstrip("/")
 
 app = Flask(__name__)
-CORS(app)
 
-ACTIVE_SESSIONS = {}  # {token: {"email":..., "name":...}}
+CORS(
+    app,
+    resources={
+        r"/api/*": {
+            "origins": [
+                FRONTEND_ORIGIN,
+                # Any local dev server on any port (Live Server, python -m http.server, etc.)
+                re.compile(r"^http://(localhost|127\.0\.0\.1)(:\d+)?$"),
+                # Page opened directly from disk (file://) sends Origin: null
+                "null",
+            ]
+        }
+    },
+    allow_headers=["Content-Type", "Authorization"],
+    methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+)
 
 
-# ---------------------------------------------------------------------------
-# Teachers (Excel is the source of truth, re-read on every login)
-# ---------------------------------------------------------------------------
+@app.after_request
+def allow_private_network(resp):
+    # Chrome/Edge: a public https page (e.g. GitHub Pages) calling a local server
+    # needs this header on the preflight response, otherwise the POST is blocked.
+    if request.headers.get("Access-Control-Request-Private-Network") == "true":
+        resp.headers["Access-Control-Allow-Private-Network"] = "true"
+    return resp
+
+# In-memory sessions are suitable for a single running instance.
+# They expire on server restart; users simply sign in again.
+ACTIVE_SESSIONS = {}
+
+
 def load_teachers():
     teachers = {}
-    if not os.path.exists(TEACHERS_FILE):
-        return teachers
-    wb = openpyxl.load_workbook(TEACHERS_FILE, data_only=True)
-    ws = wb.active
-    rows = list(ws.iter_rows(values_only=True))
-    for row in rows[1:]:
-        if not row or row[0] is None:
-            continue
-        name, email, password, department, role = (list(row) + [None] * 5)[:5]
-        if email is None or password is None:
-            continue
-        teachers[str(email).strip().lower()] = {
-            "name": str(name).strip() if name else "",
-            "password": str(password),
-            "department": str(department) if department else "",
-            "role": str(role) if role else "Admin",
+
+    # Preferred public-deployment account: configure a password hash in the host settings.
+    email = os.environ.get("TEACHER_EMAIL", "").strip().lower()
+    password_hash = os.environ.get("TEACHER_PASSWORD_HASH", "").strip()
+    if email and password_hash:
+        teachers[email] = {
+            "name": os.environ.get("TEACHER_NAME", "School Administrator"),
+            "password_hash": password_hash,
+            "department": os.environ.get("TEACHER_DEPARTMENT", ""),
+            "role": "Admin",
         }
+
+    # Optional additional accounts from Excel. Password cells must contain Werkzeug hashes.
+    if not TEACHERS_FILE.exists():
+        return teachers
+
+    workbook = openpyxl.load_workbook(TEACHERS_FILE, read_only=True, data_only=True)
+    try:
+        sheet = workbook.active
+        for row in sheet.iter_rows(min_row=2, values_only=True):
+            row = list(row or [])
+            row += [None] * (5 - len(row))
+            name, email_value, password_value, department, role = row[:5]
+
+            if not email_value or not password_value:
+                continue
+
+            normalized_email = str(email_value).strip().lower()
+            # Environment-configured account takes precedence over the spreadsheet.
+            teachers.setdefault(normalized_email, {
+                "name": str(name or "").strip(),
+                "password_hash": str(password_value).strip(),
+                "department": str(department or "").strip(),
+                "role": str(role or "Teacher").strip(),
+            })
+    finally:
+        workbook.close()
     return teachers
 
 
+def verify_teacher_password(stored_value, supplied_password):
+    # Public deployment must use Werkzeug password hashes in teachers.xlsx.
+    # Generate one locally with:
+    # python -c "from werkzeug.security import generate_password_hash; print(generate_password_hash('YOUR_PASSWORD'))"
+    if stored_value.startswith(("scrypt:", "pbkdf2:")):
+        return check_password_hash(stored_value, supplied_password)
+    return False
+
+
 def require_auth():
-    auth = request.headers.get("Authorization", "")
-    if not auth.startswith("Bearer "):
+    authorization = request.headers.get("Authorization", "")
+    if not authorization.startswith("Bearer "):
         return None
-    token = auth.split(" ", 1)[1].strip()
-    return ACTIVE_SESSIONS.get(token)
+    token = authorization.split(" ", 1)[1].strip()
+    session = ACTIVE_SESSIONS.get(token)
+    if not session:
+        return None
+    return session
 
 
-# ---------------------------------------------------------------------------
-# Bridge to the C++ backend
-# ---------------------------------------------------------------------------
 def run_student_manager(args, stdin_text=None):
-    """Runs the compiled C++ program and returns (exit_code, stdout_text)."""
-    if not os.path.exists(STUDENT_MANAGER) and not STUDENT_MANAGER.startswith("./"):
-        pass  # PATH lookup will handle it; existence check below still applies for local paths
+    if not STUDENT_MANAGER.exists():
+        return 127, "", (
+            f"Compiled C++ backend not found: {STUDENT_MANAGER}. "
+            "Build student_manager.cpp before starting Flask."
+        )
+
+    env = os.environ.copy()
+    env["STUDENT_DATA_FILE"] = str(DATA_FILE)
+
     try:
         result = subprocess.run(
-            [STUDENT_MANAGER] + args,
+            [str(STUDENT_MANAGER), *args],
             input=stdin_text,
             capture_output=True,
             text=True,
-            cwd=BASE_DIR,
-            timeout=10,
+            cwd=str(BASE_DIR),
+            env=env,
+            timeout=15,
+            check=False,
         )
-        return result.returncode, result.stdout.strip(), result.stderr.strip()
-    except FileNotFoundError:
-        return 127, "", (
-            f"Could not find the compiled backend at '{STUDENT_MANAGER}'. "
-            "Compile student_manager.cpp first (see README)."
-        )
+        out, err = result.stdout.strip(), result.stderr.strip()
+        if result.returncode != 0:
+            print(f"[student_manager] args={args} exit={result.returncode} "
+                  f"stdout={out!r} stderr={err!r}", flush=True)
+        return result.returncode, out, err
+    except subprocess.TimeoutExpired:
+        return 124, "", "C++ backend timed out."
+    except OSError as exc:
+        return 126, "", f"Could not execute C++ backend: {exc}"
+
+
+def backend_message(code, output, error, default):
+    """Turn a failed C++ call into a readable message for the browser."""
+    if output:
+        try:
+            data = json.loads(output)
+            if isinstance(data, dict) and data.get("message"):
+                return str(data["message"])
+        except ValueError:
+            pass
+    if error:
+        return error
+    if output:
+        return output
+    return (f"{default} The C++ program exited with code {code} and printed nothing "
+            f"(it likely crashed or is not built from the current student_manager.cpp: "
+            f"{STUDENT_MANAGER}).")
 
 
 def fields_line(body):
-    """Turns a student JSON payload into the pipe-delimited line the C++
-    program expects: name|batch|status|stream|address|mobile|
-    tenthPct|tenthYear|eleventhPct|eleventhYear|twelfthPct|twelfthYear"""
     def mark(level):
-        m = body.get(level) or {}
-        pct = m.get("percentage")
-        year = m.get("year")
+        item = body.get(level) or {}
+        percentage = item.get("percentage")
+        year = item.get("year")
         return (
-            "NA" if pct in (None, "") else str(pct),
+            "NA" if percentage in (None, "") else str(percentage),
             "NA" if year in (None, "") else str(int(year)),
         )
 
@@ -117,45 +187,58 @@ def fields_line(body):
     twelfth_pct, twelfth_year = mark("twelfth")
 
     fields = [
-        str(body.get("name", "")),
-        str(body.get("batch", "")),
-        str(body.get("status", "Studying")),
-        str(body.get("stream", "")),
-        str(body.get("address", "")),
-        str(body.get("mobile", "")),
+        str(body.get("name", "")).strip(),
+        str(body.get("batch", "")).strip(),
+        str(body.get("status", "Studying")).strip(),
+        str(body.get("stream", "")).strip(),
+        str(body.get("address", "")).strip(),
+        str(body.get("mobile", "")).strip(),
         tenth_pct, tenth_year,
         eleventh_pct, eleventh_year,
         twelfth_pct, twelfth_year,
     ]
-    # Guard against '|' breaking the line format (the C++ side also sanitizes).
-    fields = [f.replace("|", " ") for f in fields]
+
+    # The C++ file format is pipe-delimited; prevent fields from breaking it.
+    fields = [value.replace("|", " ").replace("\n", " ").replace("\r", " ") for value in fields]
     return "|".join(fields) + "\n"
 
 
-# ---------------------------------------------------------------------------
-# Routes
-# ---------------------------------------------------------------------------
-@app.route("/api/login", methods=["POST"])
+@app.get("/api/health")
+def health():
+    return jsonify({
+        "status": "ok",
+        "backend_exists": STUDENT_MANAGER.exists(),
+        "time": datetime.now(timezone.utc).isoformat(),
+    })
+
+
+@app.post("/api/login")
 def login():
     body = request.get_json(silent=True) or {}
     email = str(body.get("email", "")).strip().lower()
     password = str(body.get("password", ""))
 
-    teachers = load_teachers()
-    teacher = teachers.get(email)
-
-    if not teacher or teacher["password"] != password:
+    teacher = load_teachers().get(email)
+    if not teacher or not verify_teacher_password(teacher["password_hash"], password):
         return jsonify({"success": False, "message": "Invalid email or password."}), 401
 
-    token = secrets.token_hex(24)
+    token = secrets.token_urlsafe(36)
     ACTIVE_SESSIONS[token] = {
-        "email": email, "name": teacher["name"],
-        "department": teacher["department"], "loginAt": datetime.now().isoformat(),
+        "email": email,
+        "name": teacher["name"],
+        "department": teacher["department"],
+        "role": teacher["role"],
+        "loginAt": datetime.now(timezone.utc).isoformat(),
     }
-    return jsonify({"success": True, "token": token, "name": teacher["name"], "department": teacher["department"]})
+    return jsonify({
+        "success": True,
+        "token": token,
+        "name": teacher["name"],
+        "department": teacher["department"],
+    })
 
 
-@app.route("/api/logout", methods=["POST"])
+@app.post("/api/logout")
 def logout():
     auth = request.headers.get("Authorization", "")
     if auth.startswith("Bearer "):
@@ -163,50 +246,98 @@ def logout():
     return jsonify({"success": True})
 
 
-@app.route("/api/students", methods=["GET"])
+@app.get("/api/students")
 def get_students():
     if not require_auth():
         return jsonify({"message": "Unauthorized"}), 401
-    code, out, err = run_student_manager(["list"])
+
+    code, output, error = run_student_manager(["list"])
     if code != 0:
-        return jsonify({"message": err or "Backend error"}), 500
-    return app.response_class(out or "[]", mimetype="application/json")
+        return jsonify({"message": backend_message(code, output, error, "C++ backend error")}), 500
+
+    # Validate the backend response before returning it to the browser.
+    import json
+    try:
+        records = json.loads(output or "[]")
+        if not isinstance(records, list):
+            raise ValueError("Expected a JSON array.")
+    except (ValueError, TypeError):
+        return jsonify({"message": "C++ backend returned invalid JSON."}), 500
+
+    return jsonify(records)
 
 
-@app.route("/api/students", methods=["POST"])
+@app.post("/api/students")
 def add_student():
     if not require_auth():
         return jsonify({"message": "Unauthorized"}), 401
+
     body = request.get_json(silent=True) or {}
     if not str(body.get("name", "")).strip():
         return jsonify({"message": "Name is required."}), 400
-    code, out, err = run_student_manager(["add"], stdin_text=fields_line(body))
+
+    try:
+        input_line = fields_line(body)
+    except (TypeError, ValueError) as exc:
+        return jsonify({"message": str(exc)}), 400
+
+    code, output, error = run_student_manager(["add"], stdin_text=input_line)
     if code != 0:
-        return jsonify({"message": err or out or "Failed to add student."}), 400
-    return app.response_class(out, mimetype="application/json", status=201)
+        return jsonify({"message": backend_message(code, output, error, "Failed to add student.")}), 400
+
+    import json
+    try:
+        return jsonify(json.loads(output)), 201
+    except ValueError:
+        return jsonify({"message": "C++ backend returned invalid JSON."}), 500
 
 
-@app.route("/api/students/<int:student_id>", methods=["PUT"])
+@app.put("/api/students/<int:student_id>")
 def update_student(student_id):
     if not require_auth():
         return jsonify({"message": "Unauthorized"}), 401
+
     body = request.get_json(silent=True) or {}
-    code, out, err = run_student_manager(["update", str(student_id)], stdin_text=fields_line(body))
+    try:
+        input_line = fields_line(body)
+    except (TypeError, ValueError) as exc:
+        return jsonify({"message": str(exc)}), 400
+
+    code, output, error = run_student_manager(
+        ["update", str(student_id)], stdin_text=input_line
+    )
     if code != 0:
-        return jsonify({"message": err or out or "Student not found."}), 404
-    return app.response_class(out, mimetype="application/json")
+        status = 404 if "not found" in (output + error).lower() else 400
+        return jsonify({"message": backend_message(code, output, error, "Failed to update student.")}), status
+
+    import json
+    try:
+        return jsonify(json.loads(output))
+    except ValueError:
+        return jsonify({"message": "C++ backend returned invalid JSON."}), 500
 
 
-@app.route("/api/students/<int:student_id>", methods=["DELETE"])
+@app.delete("/api/students/<int:student_id>")
 def delete_student(student_id):
     if not require_auth():
         return jsonify({"message": "Unauthorized"}), 401
-    code, out, err = run_student_manager(["delete", str(student_id)])
+
+    code, output, error = run_student_manager(["delete", str(student_id)])
     if code != 0:
-        return jsonify({"message": err or out or "Student not found."}), 404
-    return app.response_class(out, mimetype="application/json")
+        status = 404 if "not found" in (output + error).lower() else 400
+        return jsonify({"message": backend_message(code, output, error, "Failed to delete student.")}), status
+
+    import json
+    try:
+        return jsonify(json.loads(output))
+    except ValueError:
+        return jsonify({"message": "C++ backend returned invalid JSON."}), 500
 
 
 if __name__ == "__main__":
-    run_student_manager(["seed"])  # only writes data if the file doesn't exist yet
-    app.run(debug=True, port=5000)
+    # Initialize the storage file only if it does not exist.
+    if not DATA_FILE.exists():
+        code, output, error = run_student_manager(["seed"])
+        if code != 0:
+            raise RuntimeError(backend_message(code, output, error, "Could not initialize C++ storage."))
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "5000")), debug=False)
